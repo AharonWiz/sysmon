@@ -1,95 +1,114 @@
-#include "sysmon.h"
+#include "sysmon_ipc.h"
+
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-static bool is_numeric_name(const char *name) {
-    if (!name || *name == '\0') {
-        return false;
-    }
-    for (const char *p = name; *p != '\0'; ++p) {
-        if (!isdigit((unsigned char)*p)) {
-            return false;
+static int write_full(int fd, const void *buf, size_t count) {
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t total_written = 0;
+
+    while (total_written < count) {
+        ssize_t n = write(fd, p + total_written, count - total_written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
         }
+        if (n == 0) {
+            return -1;
+        }
+        total_written += (size_t)n;
     }
-    return true;
+    return 0;
 }
 
-static bool read_proc_counts(int *total_out, int *running_out) {
+static int is_numeric_dir(const char *name) {
+    if (!name || *name == '\0') {
+        return 0;
+    }
+    for (const char *p = name; *p != '\0'; p++) {
+        if (!isdigit((unsigned char)*p)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int read_proc_data(ProcData *out) {
     DIR *dir = opendir("/proc");
     if (!dir) {
         perror("opendir /proc");
-        return false;
+        return -1;
     }
 
-    int total = 0;
-    int running = 0;
+    int count = 0;
     struct dirent *entry;
-
+    errno = 0;
     while ((entry = readdir(dir)) != NULL) {
-        if (!is_numeric_name(entry->d_name)) {
-            continue;
+        if (is_numeric_dir(entry->d_name)) {
+            count++;
         }
+        errno = 0;
+    }
 
-        char status_path[512];
-        int written = snprintf(status_path, sizeof(status_path),
-                               "/proc/%s/status", entry->d_name);
-        if (written < 0 || (size_t)written >= sizeof(status_path)) {
-            continue;
-        }
-
-        FILE *fp = fopen(status_path, "r");
-        if (!fp) {
-            continue;
-        }
-
-        char line[256];
-        while (fgets(line, sizeof(line), fp) != NULL) {
-            char state_code = '\0';
-            if (sscanf(line, "State: %c", &state_code) == 1) {
-                total++;
-                if (state_code == 'R') {
-                    running++;
-                }
-                break;
-            }
-        }
-
-        fclose(fp);
+    if (errno != 0) {
+        perror("readdir /proc");
+        closedir(dir);
+        return -1;
     }
 
     closedir(dir);
-    *total_out = total;
-    *running_out = running;
-    return true;
+    out->total_procs = count;
+    return 0;
 }
 
-void *proc_sensor_thread(void *arg) {
-    SystemState *state = (SystemState *)arg;
-
-    while (true) {
-        pthread_mutex_lock(&state->lock);
-        bool keep_running = state->running;
-        pthread_mutex_unlock(&state->lock);
-
-        if (!keep_running) {
-            break;
+static int ensure_fifo(const char *path) {
+    if (mkfifo(path, 0666) == -1) {
+        if (errno != EEXIST) {
+            perror("mkfifo proc");
+            return -1;
         }
+    }
+    return 0;
+}
 
-        int total = 0;
-        int running = 0;
-        if (read_proc_counts(&total, &running)) {
-            pthread_mutex_lock(&state->lock);
-            state->total_procs = total;
-            state->running_procs = running;
-            pthread_mutex_unlock(&state->lock);
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+
+    if (ensure_fifo(PROC_FIFO_PATH) != 0) {
+        return EXIT_FAILURE;
+    }
+
+    int fd = open(PROC_FIFO_PATH, O_WRONLY);
+    if (fd < 0) {
+        perror("open proc fifo");
+        return EXIT_FAILURE;
+    }
+
+    while (1) {
+        ProcData data;
+        if (read_proc_data(&data) == 0) {
+            if (write_full(fd, &data, sizeof(data)) != 0) {
+                if (errno == EPIPE) {
+                    break;
+                }
+                perror("write proc fifo");
+                close(fd);
+                return EXIT_FAILURE;
+            }
         }
-
         sleep(1);
     }
 
-    return NULL;
+    close(fd);
+    return EXIT_SUCCESS;
 }

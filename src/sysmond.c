@@ -1,113 +1,259 @@
-#include "sysmon.h"
+#include "sysmon_ipc.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
-static volatile sig_atomic_t got_sigint = 0;
+static volatile sig_atomic_t g_stop = 0;
 
-static void handle_sigint(int sig) {
+static void handle_signal(int sig) {
     (void)sig;
-    got_sigint = 1;
+    g_stop = 1;
 }
 
-void *alert_thread(void *arg) {
-    SystemState *state = (SystemState *)arg;
+static int read_full(int fd, void *buf, size_t count) {
+    unsigned char *p = (unsigned char *)buf;
+    size_t total_read = 0;
 
-    while (true) {
-        pthread_mutex_lock(&state->lock);
-        while (!state->high_load_alert && state->running) {
-            pthread_cond_wait(&state->alert_cond, &state->lock);
+    while (total_read < count) {
+        ssize_t n = read(fd, p + total_read, count - total_read);
+        if (n < 0) {
+            if (errno == EINTR) {
+                if (g_stop) {
+                    return -1;
+                }
+                continue;
+            }
+            return -1;
         }
-
-        bool keep_running = state->running;
-        bool alert_active = state->high_load_alert;
-        double load1 = state->load1;
-
-        if (alert_active) {
-            state->high_load_alert = false;
+        if (n == 0) {
+            return 1; /* EOF */
         }
-        pthread_mutex_unlock(&state->lock);
+        total_read += (size_t)n;
+    }
+    return 0;
+}
 
-        if (!keep_running && !alert_active) {
-            break;
-        }
-
-        if (alert_active) {
-            fprintf(stderr,
-                    "[ALERT] High CPU load detected: 1m loadavg = %.2f\n",
-                    load1);
+static int ensure_fifo(const char *path) {
+    if (mkfifo(path, 0666) == -1) {
+        if (errno != EEXIST) {
+            perror("mkfifo");
+            return -1;
         }
     }
-
-    return NULL;
+    return 0;
 }
 
-static void print_snapshot(SystemState *state) {
-    pthread_mutex_lock(&state->lock);
-    unsigned long mem_total = state->mem_total_kb;
-    unsigned long mem_free = state->mem_free_kb;
-    unsigned long mem_avail = state->mem_available_kb;
-    double l1 = state->load1;
-    double l5 = state->load5;
-    double l15 = state->load15;
-    int total_p = state->total_procs;
-    int running_p = state->running_procs;
-    pthread_mutex_unlock(&state->lock);
+static pid_t spawn_mem_sensor(int pipe_write_fd, int pipe_read_fd) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork mem_sensor");
+        return -1;
+    }
+    if (pid == 0) {
+        close(pipe_read_fd);
+        if (pipe_write_fd != STDOUT_FILENO) {
+            if (dup2(pipe_write_fd, STDOUT_FILENO) < 0) {
+                perror("dup2 mem_sensor");
+                _exit(EXIT_FAILURE);
+            }
+            close(pipe_write_fd);
+        }
+        char *const argv[] = {"./bin/mem_sensor", NULL};
+        execv(argv[0], argv);
+        perror("execv ./bin/mem_sensor");
+        _exit(EXIT_FAILURE);
+    }
+    return pid;
+}
 
-    printf("--- sysmon snapshot ---\n");
-    printf("Memory: total=%lu kB, free=%lu kB, available=%lu kB\n",
-           mem_total, mem_free, mem_avail);
-    printf("Loadavg: 1m=%.2f, 5m=%.2f, 15m=%.2f\n", l1, l5, l15);
-    printf("Processes: total=%d, running=%d\n", total_p, running_p);
+static pid_t spawn_fifo_sensor(const char *bin_path, int pipe_read_fd, int pipe_write_fd) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork sensor");
+        return -1;
+    }
+    if (pid == 0) {
+        if (pipe_read_fd >= 0) {
+            close(pipe_read_fd);
+        }
+        if (pipe_write_fd >= 0) {
+            close(pipe_write_fd);
+        }
+        char *const argv[] = {(char *)bin_path, NULL};
+        execv(argv[0], argv);
+        perror("execv sensor");
+        _exit(EXIT_FAILURE);
+    }
+    return pid;
+}
+
+static void print_dashboard(const MemData *mem, int has_mem,
+                            const CpuData *cpu, int has_cpu,
+                            const ProcData *proc, int has_proc) {
+    printf("\n=== sysmon (Phase 3 - Multi-Process IPC) ===\n");
+
+    if (has_mem) {
+        long used_kb = mem->mem_total - mem->mem_avail;
+        double mem_pct = (mem->mem_total > 0)
+                             ? ((double)used_kb / (double)mem->mem_total) * 100.0
+                             : 0.0;
+        printf("MEM  : used %ld kB / total %ld kB (%.1f%% used), avail %ld kB | swap free %ld/%ld kB\n",
+               used_kb, mem->mem_total, mem_pct, mem->mem_avail,
+               mem->swap_free, mem->swap_total);
+        if (mem_pct >= 85.0) {
+            printf("ALERT: High memory usage (%.1f%%)\n", mem_pct);
+        }
+    } else {
+        printf("MEM  : waiting for data...\n");
+    }
+
+    if (has_cpu) {
+        printf("CPU  : loadavg 1m=%.2f, 5m=%.2f, 15m=%.2f\n",
+               cpu->load1, cpu->load5, cpu->load15);
+        if (cpu->load1 >= 4.0) {
+            printf("ALERT: High CPU load1 (%.2f)\n", cpu->load1);
+        }
+    } else {
+        printf("CPU  : waiting for data...\n");
+    }
+
+    if (has_proc) {
+        printf("PROC : active processes = %d\n", proc->total_procs);
+        if (proc->total_procs >= 500) {
+            printf("ALERT: High process count (%d)\n", proc->total_procs);
+        }
+    } else {
+        printf("PROC : waiting for data...\n");
+    }
+    fflush(stdout);
 }
 
 int main(void) {
     struct sigaction sa;
-    sa.sa_handler = handle_sigint;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
     sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
-    SystemState state = {0};
-    state.running = true;
-    pthread_mutex_init(&state.lock, NULL);
-    pthread_cond_init(&state.alert_cond, NULL);
-
-    pthread_t mem_tid, cpu_tid, proc_tid, alert_tid;
-    if (pthread_create(&mem_tid, NULL, mem_sensor_thread, &state) != 0 ||
-        pthread_create(&cpu_tid, NULL, cpu_sensor_thread, &state) != 0 ||
-        pthread_create(&proc_tid, NULL, proc_sensor_thread, &state) != 0 ||
-        pthread_create(&alert_tid, NULL, alert_thread, &state) != 0) {
-        perror("pthread_create");
-        pthread_mutex_lock(&state.lock);
-        state.running = false;
-        pthread_cond_broadcast(&state.alert_cond);
-        pthread_mutex_unlock(&state.lock);
-        return 1;
+    if (ensure_fifo(CPU_FIFO_PATH) != 0 || ensure_fifo(PROC_FIFO_PATH) != 0) {
+        return EXIT_FAILURE;
     }
 
-    while (!got_sigint) {
-        sleep(2);
-        if (got_sigint) {
+    int mem_pipe[2] = {-1, -1};
+    if (pipe(mem_pipe) != 0) {
+        perror("pipe");
+        unlink(CPU_FIFO_PATH);
+        unlink(PROC_FIFO_PATH);
+        return EXIT_FAILURE;
+    }
+
+    /* פתיחה בקריאה-כתיבה מונעת חסימה אם הכותב טרם נפתח */
+    int cpu_fd = open(CPU_FIFO_PATH, O_RDWR | O_NONBLOCK);
+    int proc_fd = open(PROC_FIFO_PATH, O_RDWR | O_NONBLOCK);
+    if (cpu_fd < 0 || proc_fd < 0) {
+        perror("open fifos");
+        if (cpu_fd >= 0) close(cpu_fd);
+        if (proc_fd >= 0) close(proc_fd);
+        close(mem_pipe[0]);
+        close(mem_pipe[1]);
+        unlink(CPU_FIFO_PATH);
+        unlink(PROC_FIFO_PATH);
+        return EXIT_FAILURE;
+    }
+
+    pid_t pid_mem = spawn_mem_sensor(mem_pipe[1], mem_pipe[0]);
+    close(mem_pipe[1]);
+
+    pid_t pid_cpu = spawn_fifo_sensor("./bin/cpu_sensor", mem_pipe[0], -1);
+    pid_t pid_proc = spawn_fifo_sensor("./bin/proc_sensor", mem_pipe[0], -1);
+
+    if (pid_mem < 0 || pid_cpu < 0 || pid_proc < 0) {
+        g_stop = 1;
+    }
+
+    MemData mem_data;
+    CpuData cpu_data;
+    ProcData proc_data;
+    memset(&mem_data, 0, sizeof(mem_data));
+    memset(&cpu_data, 0, sizeof(cpu_data));
+    memset(&proc_data, 0, sizeof(proc_data));
+
+    int has_mem = 0, has_cpu = 0, has_proc = 0;
+
+    struct pollfd fds[3];
+    fds[0].fd = mem_pipe[0];
+    fds[0].events = POLLIN;
+    fds[1].fd = cpu_fd;
+    fds[1].events = POLLIN;
+    fds[2].fd = proc_fd;
+    fds[2].events = POLLIN;
+
+    while (!g_stop) {
+        int ret = poll(fds, 3, 1000);
+        if (ret < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("poll");
             break;
         }
-        print_snapshot(&state);
+
+        int updated = 0;
+
+        if (fds[0].revents & POLLIN) {
+            int rc = read_full(mem_pipe[0], &mem_data, sizeof(mem_data));
+            if (rc == 0) {
+                has_mem = 1;
+                updated = 1;
+            }
+        }
+
+        if (fds[1].revents & POLLIN) {
+            int rc = read_full(cpu_fd, &cpu_data, sizeof(cpu_data));
+            if (rc == 0) {
+                has_cpu = 1;
+                updated = 1;
+            }
+        }
+
+        if (fds[2].revents & POLLIN) {
+            int rc = read_full(proc_fd, &proc_data, sizeof(proc_data));
+            if (rc == 0) {
+                has_proc = 1;
+                updated = 1;
+            }
+        }
+
+        if (updated) {
+            print_dashboard(&mem_data, has_mem, &cpu_data, has_cpu, &proc_data, has_proc);
+        }
     }
 
-    pthread_mutex_lock(&state.lock);
-    state.running = false;
-    pthread_cond_broadcast(&state.alert_cond);
-    pthread_mutex_unlock(&state.lock);
+    if (pid_mem > 0) kill(pid_mem, SIGTERM);
+    if (pid_cpu > 0) kill(pid_cpu, SIGTERM);
+    if (pid_proc > 0) kill(pid_proc, SIGTERM);
 
-    pthread_join(mem_tid, NULL);
-    pthread_join(cpu_tid, NULL);
-    pthread_join(proc_tid, NULL);
-    pthread_join(alert_tid, NULL);
+    if (pid_mem > 0) waitpid(pid_mem, NULL, 0);
+    if (pid_cpu > 0) waitpid(pid_cpu, NULL, 0);
+    if (pid_proc > 0) waitpid(pid_proc, NULL, 0);
 
-    pthread_cond_destroy(&state.alert_cond);
-    pthread_mutex_destroy(&state.lock);
+    close(mem_pipe[0]);
+    close(cpu_fd);
+    close(proc_fd);
+    unlink(CPU_FIFO_PATH);
+    unlink(PROC_FIFO_PATH);
 
-    printf("sysmon stopped cleanly.\n");
-    return 0;
+    printf("\nsysmond stopped cleanly.\n");
+    return EXIT_SUCCESS;
 }
+

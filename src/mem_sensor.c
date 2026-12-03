@@ -1,66 +1,83 @@
-#include "sysmon.h"
+#include "sysmon_ipc.h"
+
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-static bool read_meminfo_values(unsigned long *total_kb,
-                                unsigned long *free_kb,
-                                unsigned long *avail_kb) {
+static int write_full(int fd, const void *buf, size_t count) {
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t total_written = 0;
+
+    while (total_written < count) {
+        ssize_t n = write(fd, p + total_written, count - total_written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        total_written += (size_t)n;
+    }
+    return 0;
+}
+
+static int read_mem_data(MemData *out) {
     FILE *fp = fopen("/proc/meminfo", "r");
     if (!fp) {
         perror("fopen /proc/meminfo");
-        return false;
+        return -1;
     }
 
+    memset(out, 0, sizeof(*out));
     char line[256];
-    bool got_total = false, got_free = false, got_avail = false;
+    int found = 0;
 
     while (fgets(line, sizeof(line), fp) != NULL) {
-        unsigned long val = 0;
-        if (sscanf(line, "MemTotal: %lu kB", &val) == 1) {
-            *total_kb = val;
-            got_total = true;
-        } else if (sscanf(line, "MemFree: %lu kB", &val) == 1) {
-            *free_kb = val;
-            got_free = true;
-        } else if (sscanf(line, "MemAvailable: %lu kB", &val) == 1) {
-            *avail_kb = val;
-            got_avail = true;
-        }
-
-        if (got_total && got_free && got_avail) {
-            break;
+        long val = 0;
+        if (sscanf(line, "MemTotal: %ld kB", &val) == 1) {
+            out->mem_total = val;
+            found++;
+        } else if (sscanf(line, "MemFree: %ld kB", &val) == 1) {
+            out->mem_free = val;
+            found++;
+        } else if (sscanf(line, "MemAvailable: %ld kB", &val) == 1) {
+            out->mem_avail = val;
+            found++;
+        } else if (sscanf(line, "SwapTotal: %ld kB", &val) == 1) {
+            out->swap_total = val;
+            found++;
+        } else if (sscanf(line, "SwapFree: %ld kB", &val) == 1) {
+            out->swap_free = val;
+            found++;
         }
     }
 
     fclose(fp);
-    return got_total && got_free && got_avail;
+    return (found == 5) ? 0 : -1;
 }
 
-void *mem_sensor_thread(void *arg) {
-    SystemState *state = (SystemState *)arg;
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
 
-    while (true) {
-        pthread_mutex_lock(&state->lock);
-        bool keep_running = state->running;
-        pthread_mutex_unlock(&state->lock);
-
-        if (!keep_running) {
-            break;
+    while (1) {
+        MemData data;
+        if (read_mem_data(&data) == 0) {
+            if (write_full(STDOUT_FILENO, &data, sizeof(data)) != 0) {
+                if (errno == EPIPE) {
+                    break;
+                }
+                perror("write mem_sensor");
+                return EXIT_FAILURE;
+            }
         }
-
-        unsigned long total_kb = 0, free_kb = 0, avail_kb = 0;
-        if (read_meminfo_values(&total_kb, &free_kb, &avail_kb)) {
-            pthread_mutex_lock(&state->lock);
-            state->mem_total_kb = total_kb;
-            state->mem_free_kb = free_kb;
-            state->mem_available_kb = avail_kb;
-            pthread_mutex_unlock(&state->lock);
-        }
-
         sleep(1);
     }
 
-    return NULL;
+    return EXIT_SUCCESS;
 }
